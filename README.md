@@ -185,7 +185,7 @@ Verbose logging: `RUST_LOG=debug pqcscan tls-scan -t example.com --validate-hand
 **pqcscan** scans SSH and TLS servers for post-quantum cryptography support.
 
 ### Advertisement Detection (default)
-Sends raw TLS ClientHello messages to probe which PQC key exchange groups a server accepts. Parses the ServerHello to extract the negotiated cipher suite, key exchange group, TLS version, and detects HelloRetryRequests (RFC 8446). For SSH, reads the server's `SSH_MSG_KEXINIT` to identify PQC KEX algorithms and to flag weak or quantum-vulnerable key exchange — SHA-1 exchanges and the small 768-bit (group1) and 2048-bit (group14) MODP groups that an attacker could downgrade to. Cipher, MAC, and host-key hygiene is out of scope by design; use a dedicated tool such as ssh-audit for that.
+Sends raw TLS ClientHello messages to probe which PQC key exchange groups a server accepts. Parses the ServerHello to extract the negotiated cipher suite, key exchange group, TLS version, and detects HelloRetryRequests (RFC 8446). For SSH, reads the server's `SSH_MSG_KEXINIT` to identify PQC KEX algorithms and to flag weak or quantum-vulnerable key exchange — SHA-1 exchanges and the small 768-bit (group1) and 2048-bit (group14) MODP groups that an attacker could downgrade to.
 
 The raw ClientHello pqcscan sends is minimal and easy to fingerprint, so some CDNs and WAFs drop it without replying. When a target accepts the TCP connection but returns no valid TLS record to any probe, pqcscan retries once with a realistic, browser-like rustls handshake to resolve the status. A TLS quick scan therefore reports one of three states:
 
@@ -254,7 +254,7 @@ For SSH, the tool identifies PQC KEX algorithms:
 | mlkem1024nistp384-sha384 | Hybrid (ML-KEM-1024 + P-384) |
 | sntrup761-sha512 | Standalone (NTRU Prime) |
 
-It also flags weak or non-post-quantum SSH key exchange that an attacker could downgrade to — SHA-1-based exchanges and the small `diffie-hellman-group1` (768-bit) and `diffie-hellman-group14` (2048-bit) MODP groups. Cipher, MAC, and host-key hygiene is intentionally left to dedicated tools such as ssh-audit.
+It also flags weak or non-post-quantum SSH key exchange that an attacker could downgrade to — SHA-1-based exchanges and the small `diffie-hellman-group1` (768-bit) and `diffie-hellman-group14` (2048-bit) MODP groups.
 
 For certificates, the tool recognizes PQC signature algorithms:
 
