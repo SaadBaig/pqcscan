@@ -93,7 +93,6 @@ mod unit_tests {
             peer_certificate_key_type: None,
             peer_certificate_key_bits: None,
             peer_certificate_validity_days: None,
-            session_tickets_received: None,
             handshake_error: None,
         }
     }
@@ -109,7 +108,6 @@ mod unit_tests {
             peer_certificate_key_type: None,
             peer_certificate_key_bits: None,
             peer_certificate_validity_days: None,
-            session_tickets_received: None,
             handshake_error: Some("test error".to_string()),
         }
     }

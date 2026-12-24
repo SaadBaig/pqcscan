@@ -116,7 +116,7 @@ fn print_scan_summary(results: &Scan, config: &Config) {
                                 }
                             }
                         } else {
-                            println!("  │  ❌ PQC Key Exchange: Failed");
+                            println!("  │  ❌ PQC Key Exchange: Not Offered");
                         }
                     }
 
@@ -130,13 +130,13 @@ fn print_scan_summary(results: &Scan, config: &Config) {
                                     .and_then(|h| h.negotiated_group.as_deref())
                                     .unwrap_or("X25519");
                                 println!("  │");
-                                println!("  │  ⚠️  Vulnerable key exchange algorithms:");
+                                println!("  │  ⚠️  Quantum-vulnerable key exchange algorithms:");
                                 println!("  │        - ECDHE (TLS 1.2)");
                                 println!("  │        - {} (TLS 1.3)", group);
                             }
                             "TLS 1.2 Static RSA Key Exchange" => {
                                 println!("  │");
-                                println!("  │  ⚠️  Vulnerable key exchange algorithms:");
+                                println!("  │  ⚠️  Quantum-vulnerable key exchange algorithms:");
                                 println!("  │        - static RSA (TLS 1.2) — no forward secrecy");
                             }
                             "TLS 1.2 Not Supported" => continue,
@@ -159,12 +159,12 @@ fn print_scan_summary(results: &Scan, config: &Config) {
                             }
                             "RSA-2048 Certificate" => {
                                 println!("  │");
-                                println!("  │  ⚠️  Vulnerable certificate algorithms:");
+                                println!("  │  ⚠️  Quantum-vulnerable certificate algorithms:");
                                 println!("  │        - RSA-2048");
                             }
                             "RSA Certificate" => {
                                 println!("  │");
-                                println!("  │  ⚠️  Vulnerable certificate algorithms:");
+                                println!("  │  ⚠️  Quantum-vulnerable certificate algorithms:");
                                 println!("  │        - RSA");
                             }
                             "ECDSA Certificate" => {
@@ -175,7 +175,7 @@ fn print_scan_summary(results: &Scan, config: &Config) {
                                 let kt = hs.and_then(|h| h.peer_certificate_key_type.as_deref())
                                     .unwrap_or("ECDSA");
                                 println!("  │");
-                                println!("  │  ⚠️  Vulnerable certificate algorithms:");
+                                println!("  │  ⚠️  Quantum-vulnerable certificate algorithms:");
                                 println!("  │        - {}", kt);
                             }
                             "PQC Certificate" => {
@@ -776,7 +776,9 @@ fn escape_xml(s: &str) -> String {
 }
 
 fn main() -> Result<()> {
-    env_logger::Builder::from_env(Env::default().default_filter_or("info")).init();
+    // Quiet by default so the summary stands alone on stdout; opt into progress/diagnostics
+    // with RUST_LOG=info (or debug/trace). Warnings and errors still show.
+    env_logger::Builder::from_env(Env::default().default_filter_or("warn")).init();
 
     log::info!("PQCscan {} starting", crate_version!());
 
@@ -999,7 +1001,7 @@ fn main() -> Result<()> {
         generate_report_from_scan(report_file, &results)?;
     }
 
-    log::info!("PQCscan finished");
+    log::debug!("PQCscan finished");
 
     Ok(())
 }

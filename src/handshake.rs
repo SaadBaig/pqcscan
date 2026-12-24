@@ -22,7 +22,6 @@ pub struct HandshakeValidation {
     pub peer_certificate_key_type: Option<String>,
     pub peer_certificate_key_bits: Option<u32>,
     pub peer_certificate_validity_days: Option<i64>,
-    pub session_tickets_received: Option<u32>,
     pub handshake_error: Option<String>,
 }
 
@@ -47,7 +46,6 @@ fn failed_validation(error: impl std::fmt::Display) -> HandshakeValidation {
         peer_certificate_key_type: None,
         peer_certificate_key_bits: None,
         peer_certificate_validity_days: None,
-        session_tickets_received: None,
         handshake_error: Some(error.to_string()),
     }
 }
@@ -111,10 +109,9 @@ impl ServerCertVerifier for NoVerifier {
 
 /// Filter PQC/ML-KEM groups out of a crypto provider's key exchange groups.
 fn filter_pqc_groups(provider: &mut rustls::crypto::CryptoProvider) {
-    provider.kx_groups.retain(|g| {
-        let name = format!("{:?}", g.name()).to_uppercase();
-        !name.contains("MLKEM") && !name.contains("ML_KEM") && !name.contains("KYBER")
-    });
+    provider
+        .kx_groups
+        .retain(|g| !is_pqc_group(&format!("{:?}", g.name())));
 }
 
 /// Build a rustls ClientConfig with the given provider and protocol versions.
@@ -138,10 +135,9 @@ fn build_client_config(
 fn build_pqc_client_config() -> Result<Arc<ClientConfig>> {
     let mut provider = rustls_post_quantum::provider();
     // Remove all classical (non-PQC) groups so the server MUST negotiate PQC
-    provider.kx_groups.retain(|g| {
-        let name = format!("{:?}", g.name()).to_uppercase();
-        name.contains("MLKEM") || name.contains("ML_KEM") || name.contains("KYBER")
-    });
+    provider
+        .kx_groups
+        .retain(|g| is_pqc_group(&format!("{:?}", g.name())));
     build_client_config(provider, &[&rustls::version::TLS13])
 }
 
@@ -250,7 +246,6 @@ fn do_handshake(
         peer_certificate_key_type: cert_info.key_type,
         peer_certificate_key_bits: cert_info.key_bits,
         peer_certificate_validity_days: cert_info.validity_days,
-        session_tickets_received: None, // rustls doesn't expose ticket count publicly
         handshake_error: None,
     }
 }

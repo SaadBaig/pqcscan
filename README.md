@@ -102,11 +102,11 @@ $ pqcscan tls-scan -t cloudflare.com --validate-handshake
   │        - X25519Kyber768Draft00 (deprecated)
   │        - X25519MLKEM768
   │
-  │  ⚠️ Vulnerable key exchange algorithms:
+  │  ⚠️ Quantum-vulnerable key exchange algorithms:
   │        - ECDHE (TLS 1.2)
   │        - X25519 (TLS 1.3)
   │
-  │  ⚠️ Vulnerable certificate algorithms:
+  │  ⚠️ Quantum-vulnerable certificate algorithms:
   │        - ECDSA-P-256
   │
   │  🔧 Remediation:

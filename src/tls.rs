@@ -75,12 +75,6 @@ struct Extension {
     pub payload: Vec<u8>,
 }
 
-struct KeyShareEntry {
-    group: u16,
-    exchange_len: u16,
-    exchange: Vec<u8>,
-}
-
 pub(crate) struct ServerHelloResult {
     pub(crate) negotiated_cipher_suite: u16,
     pub(crate) negotiated_version: u16,
@@ -97,12 +91,18 @@ pub(crate) enum ProbeOutcome {
     Rejected,
 }
 
+/// RFC 8446 §4.1.3 — a ServerHello whose random equals this sentinel is a HelloRetryRequest.
+const HRR_RANDOM: [u8; 32] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
+    0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
+    0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+];
+
 pub struct TlsConfig {
     pub default_port: u16,
     pub groups: HashMap<String, TlsGroup>,
-    #[allow(dead_code)] // will be used in future
     pub cipher_suites: HashMap<String, TlsCipherSuite>,
-    #[allow(dead_code)] // will be used in future
     pub sig_schemes: HashMap<String, TlsSigScheme>,
 }
 
@@ -150,18 +150,6 @@ impl TlsConfig {
         self.cipher_suites.iter()
             .find(|(_, cs)| cs.cipher_suite_id == id)
             .map(|(name, _)| name.clone())
-    }
-}
-
-impl KeyShareEntry {
-    #![allow(dead_code)]
-    pub fn new(group: u16, exchange: Vec<u8>) -> KeyShareEntry {
-        let exchange_len = exchange.len() as u16;
-        KeyShareEntry {
-            group,
-            exchange_len,
-            exchange,
-        }
     }
 }
 
@@ -301,21 +289,13 @@ impl Extension {
         })
     }
 
-    fn key_share(keyshares: &[KeyShareEntry]) -> Result<Extension> {
+    /// An empty key_share extension — a zero-length `client_shares` list. pqcscan advertises
+    /// groups via supported_groups but sends no key material, so the server answers with its
+    /// ServerHello (or a HelloRetryRequest) without a real key exchange, which is all the probe
+    /// needs to learn whether the group is accepted.
+    fn key_share() -> Result<Extension> {
         let mut buf: Vec<u8> = vec![];
-
-        let mut keyshare_len: u16 = 0;
-        for keyshare in keyshares {
-            keyshare_len = keyshare_len + keyshare.exchange_len + 4;
-        }
-
-        buf.write_u16::<NetworkEndian>(keyshare_len)?;
-        for keyshare in keyshares {
-            buf.write_u16::<NetworkEndian>(keyshare.group)?;
-            buf.write_u16::<NetworkEndian>(keyshare.exchange_len)?;
-            buf.write_all(&keyshare.exchange)?;
-        }
-
+        buf.write_u16::<NetworkEndian>(0)?; // client_shares length = 0
         Ok(Extension {
             ext_type: 51,
             ext_len: buf.len().try_into()?,
@@ -440,8 +420,6 @@ fn tls_connect_with_group(
         .map(|ss| ss.sig_scheme_id)
         .collect();
 
-    let keyshares: Vec<KeyShareEntry> = vec![];
-
     let mut chb = ClientHelloBuilder::new();
     for cipher in ciphers {
         chb.add_cipher_suite(cipher);
@@ -452,7 +430,7 @@ fn tls_connect_with_group(
     chb.add_extension(Extension::signature_algorithms(sigschemes)?);
     chb.add_extension(Extension::status_request()?);
     chb.add_extension(Extension::supported_groups(groups)?);
-    chb.add_extension(Extension::key_share(&keyshares)?);
+    chb.add_extension(Extension::key_share()?);
     chb.add_extension(Extension::record_size_limit(16385)?);
     chb.add_extension(Extension::signed_certificate_timestamp()?);
     chb.add_extension(Extension::extended_master_secret()?);
@@ -512,13 +490,6 @@ pub(crate) fn parse_server_hello(full_record: &[u8]) -> Result<ProbeOutcome> {
         let mut server_random = [0u8; 32];
         cursor.read_exact(&mut server_random)?;
 
-        // RFC 8446 Section 4.1.3: HelloRetryRequest uses a special sentinel random value
-        const HRR_RANDOM: [u8; 32] = [
-            0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
-            0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
-            0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
-            0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
-        ];
         let is_hello_retry_request = server_random == HRR_RANDOM;
         if is_hello_retry_request {
             log::info!("TLS: received HelloRetryRequest (not a real ServerHello)");
@@ -998,14 +969,6 @@ pub async fn tls_scan_target(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // HelloRetryRequest sentinel random from RFC 8446 §4.1.3.
-    const HRR_RANDOM: [u8; 32] = [
-        0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11,
-        0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
-        0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E,
-        0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
-    ];
 
     /// Assemble a minimal but well-formed TLS 1.3 ServerHello record carrying a
     /// supported_versions (TLS 1.3) and a key_share extension naming `group`.
