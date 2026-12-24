@@ -29,9 +29,6 @@
 
 # Installation
 
-## Binary Releases
-Binary releases for Linux, macOS, and Windows are available on the [releases](https://github.com/SaadBaig/pqcscan/releases) page.
-
 ## Building from Source
 
 Requires Rust 1.83 or later (for rustls compatibility).
