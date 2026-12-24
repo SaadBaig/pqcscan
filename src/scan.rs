@@ -18,6 +18,7 @@ pub enum ScanResult {
         pqc_supported: bool,
         pqc_algos: Option<Vec<String>>,
         nonpqc_algos: Option<Vec<String>>,
+        weak_kex: Option<Vec<String>>,
         hndl_assessment: Option<HndlAssessment>,
     },
     Tls {
@@ -32,10 +33,23 @@ pub enum ScanResult {
         negotiated_group: Option<String>,
         negotiated_version: Option<String>,
         is_hello_retry_request: bool,
+        /// TCP connected but no probe produced a valid TLS response — PQC status undetermined.
+        indeterminate: bool,
         handshake_pqc: Option<Box<HandshakeValidation>>,
         handshake_classical: Option<Box<HandshakeValidation>>,
         handshake_tls12: Option<Box<HandshakeValidation>>,
         downgrade_check: Option<DowngradeCheck>,
+        hndl_assessment: Option<HndlAssessment>,
+    },
+    Cert {
+        path: String,
+        error: Option<String>,
+        subject: Option<String>,
+        key_type: Option<String>,
+        key_bits: Option<u32>,
+        sig_algo: Option<String>,
+        validity_days: Option<i64>,
+        days_until_expiry: Option<i64>,
         hndl_assessment: Option<HndlAssessment>,
     },
     Done,
@@ -54,6 +68,8 @@ pub struct Scan {
 pub enum ScanType {
     Ssh,
     Tls,
+    /// Offline certificate-file scan. Does not go through the network scan runner.
+    Cert,
 }
 
 pub struct ScanOptions {
@@ -140,6 +156,9 @@ pub async fn scan_runner(config: Arc<Config>, scan: ScanOptions) -> Scan {
                         .await
                     }
                     ScanType::Ssh => ssh_scan_target(&config, &target).await,
+                    // Certificate-file scans run offline via certfile::cert_scan and never
+                    // reach the network scan runner.
+                    ScanType::Cert => ScanResult::Done,
                 };
                 let _ = results_tx.send(result).await;
             }

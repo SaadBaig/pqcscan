@@ -223,7 +223,7 @@ fn do_handshake(
 
     let cert_info = match conn.peer_certificates() {
             Some(certs) if !certs.is_empty() => {
-                parse_leaf_certificate(&certs[0])
+                parse_certificate_der(certs[0].as_ref())
             }
             _ => CertInfo {
                 subject: None,
@@ -231,6 +231,7 @@ fn do_handshake(
                 key_type: None,
                 key_bits: None,
                 validity_days: None,
+                not_after: None,
             },
         };
 
@@ -255,20 +256,22 @@ fn do_handshake(
 }
 
 /// Parsed certificate metadata.
-struct CertInfo {
-    subject: Option<String>,
-    sig_algo: Option<String>,
-    key_type: Option<String>,
-    key_bits: Option<u32>,
-    validity_days: Option<i64>,
+pub(crate) struct CertInfo {
+    pub subject: Option<String>,
+    pub sig_algo: Option<String>,
+    pub key_type: Option<String>,
+    pub key_bits: Option<u32>,
+    pub validity_days: Option<i64>,
+    /// Expiry as a Unix timestamp, for computing days remaining relative to now.
+    pub not_after: Option<i64>,
 }
 
 /// Parse a DER-encoded leaf certificate and extract key type, key bits,
 /// signature algorithm, subject, and validity period.
-fn parse_leaf_certificate(cert_der: &CertificateDer<'_>) -> CertInfo {
+pub(crate) fn parse_certificate_der(der: &[u8]) -> CertInfo {
     use x509_parser::prelude::*;
 
-    let (_, cert) = match X509Certificate::from_der(cert_der.as_ref()) {
+    let (_, cert) = match X509Certificate::from_der(der) {
         Ok(parsed) => parsed,
         Err(e) => {
             log::debug!("Failed to parse X.509 certificate: {}", e);
@@ -278,6 +281,7 @@ fn parse_leaf_certificate(cert_der: &CertificateDer<'_>) -> CertInfo {
                 key_type: None,
                 key_bits: None,
                 validity_days: None,
+                not_after: None,
             };
         }
     };
@@ -375,6 +379,7 @@ fn parse_leaf_certificate(cert_der: &CertificateDer<'_>) -> CertInfo {
         key_type: Some(key_type),
         key_bits,
         validity_days: Some(validity_days),
+        not_after: Some(not_after),
     }
 }
 
@@ -382,6 +387,61 @@ fn parse_leaf_certificate(cert_der: &CertificateDer<'_>) -> CertInfo {
 pub fn is_pqc_group(group: &str) -> bool {
     let g = group.to_uppercase();
     g.contains("MLKEM") || g.contains("ML_KEM") || g.contains("KYBER")
+}
+
+/// Classify a PQC key-exchange group as hybrid — a classical exchange (X25519 or a NIST P-curve)
+/// paired with an ML-KEM/Kyber KEM, e.g. `X25519MLKEM768` — versus a standalone PQC group such as
+/// `MLKEM768`. Used to bucket a group resolved via the rustls fallback into the correct report
+/// list. Returns false for non-PQC groups.
+pub fn is_hybrid_pqc_group(group: &str) -> bool {
+    if !is_pqc_group(group) {
+        return false;
+    }
+    let g = group.to_uppercase();
+    g.contains("X25519")
+        || g.contains("SECP")
+        || g.contains("NISTP")
+        || g.contains("P256")
+        || g.contains("P384")
+        || g.contains("P521")
+}
+
+/// Result of the rustls fallback used when the raw byte probe gets no TLS response at all.
+pub enum FallbackResolution {
+    /// Server completed a PQC key exchange; carries the negotiated group name.
+    PqcSupported(String),
+    /// Server completed a classical handshake only — reachable, but no PQC.
+    NoPqc,
+    /// rustls could not complete any handshake either — genuinely undetermined.
+    Unreachable,
+}
+
+/// Resolve PQC support with a realistic (browser-like) rustls ClientHello, for use when the raw
+/// byte probe received no valid TLS record — typically a CDN or WAF dropping pqcscan's minimal,
+/// easily-fingerprinted hello. Tries a PQC-only handshake, then a classical one so that
+/// "reachable but no PQC" can be told apart from "unreachable". Only one or two handshakes, and
+/// only invoked for the minority of hosts the raw probe could not resolve.
+pub fn resolve_via_handshake(config: &Config, target: &Target) -> FallbackResolution {
+    if let Ok(cfg) = build_pqc_client_config() {
+        let hs = do_handshake(&cfg, target, config.connection_timeout);
+        if hs.completed {
+            if let Some(group) = hs.negotiated_group.filter(|g| is_pqc_group(g)) {
+                return FallbackResolution::PqcSupported(group);
+            }
+            return FallbackResolution::NoPqc;
+        }
+    }
+    // A completed classical (TLS 1.3) or TLS 1.2 handshake proves the host is reachable and
+    // lacks PQC — neither path can carry a post-quantum group.
+    for cfg in [build_classical_client_config(), build_tls12_client_config()]
+        .into_iter()
+        .flatten()
+    {
+        if do_handshake(&cfg, target, config.connection_timeout).completed {
+            return FallbackResolution::NoPqc;
+        }
+    }
+    FallbackResolution::Unreachable
 }
 
 /// Result of the full handshake validation suite (PQC, classical, TLS 1.2, downgrade check).

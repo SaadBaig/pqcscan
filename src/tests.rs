@@ -1,6 +1,6 @@
 #[cfg(test)]
-mod tests {
-    use crate::handshake::{is_pqc_group, HandshakeValidation, DowngradeCheck};
+mod unit_tests {
+    use crate::handshake::{is_pqc_group, is_hybrid_pqc_group, HandshakeValidation, DowngradeCheck};
     use crate::hndl::{self, HndlInput, HndlSeverity};
     use crate::utils::parse_single_target;
 
@@ -31,6 +31,27 @@ mod tests {
         assert!(!is_pqc_group("secp384r1"));
         assert!(!is_pqc_group("ffdhe2048"));
         assert!(!is_pqc_group(""));
+    }
+
+    // ── is_hybrid_pqc_group ───────────────────────────────────
+
+    #[test]
+    fn hybrid_pqc_group_detects_combined_exchanges() {
+        // A classical exchange paired with an ML-KEM/Kyber KEM is hybrid.
+        assert!(is_hybrid_pqc_group("X25519MLKEM768"));
+        assert!(is_hybrid_pqc_group("SecP256r1Kyber768Draft00"));
+        assert!(is_hybrid_pqc_group("SECP384R1MLKEM1024"));
+    }
+
+    #[test]
+    fn hybrid_pqc_group_rejects_standalone_and_classical() {
+        // Standalone PQC groups are PQC but not hybrid.
+        assert!(!is_hybrid_pqc_group("MLKEM768"));
+        assert!(!is_hybrid_pqc_group("MLKEM1024"));
+        // Non-PQC groups are never hybrid-PQC.
+        assert!(!is_hybrid_pqc_group("X25519"));
+        assert!(!is_hybrid_pqc_group("secp256r1"));
+        assert!(!is_hybrid_pqc_group(""));
     }
 
     // ── parse_single_target ───────────────────────────────────
@@ -118,6 +139,24 @@ mod tests {
         let result = hndl::assess_hndl_risk(&input);
         assert_eq!(result.risk_level, HndlSeverity::Critical);
         assert!(result.quantum_vulnerable);
+    }
+
+    // ── TLS Risk: no handshake completed = UNDETERMINED, not CRITICAL ──
+
+    #[test]
+    fn risk_no_handshake_is_undetermined() {
+        let pqc_hs = make_failed_handshake();
+        let classical_hs = make_failed_handshake();
+        let tls12_hs = make_failed_handshake();
+        let dc = make_downgrade(false);
+        let input = HndlInput {
+            pqc_supported: false, handshake_pqc: Some(&pqc_hs),
+            handshake_classical: Some(&classical_hs), handshake_tls12: Some(&tls12_hs),
+            downgrade_check: Some(&dc), cert_key_type: None, cert_key_bits: None, cert_validity_days: None,
+        };
+        let result = hndl::assess_hndl_risk(&input);
+        assert!(result.findings.iter().any(|f| f.category == "PQC Status Undetermined"));
+        assert!(!result.findings.iter().any(|f| f.category == "No PQC Key Exchange"));
     }
 
     // ── TLS Risk: Static RSA = CRITICAL ──────────────────────
@@ -318,19 +357,35 @@ mod tests {
 
     // ── SSH Risk ─────────────────────────────────────────────
 
+    fn ssh_risk(
+        pqc_supported: bool,
+        pqc_algos: &[&str],
+        nonpqc_algos: &[&str],
+        weak_kex: &[&str],
+    ) -> hndl::HndlAssessment {
+        let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        hndl::assess_ssh_hndl_risk(
+            pqc_supported,
+            &own(pqc_algos),
+            &own(nonpqc_algos),
+            &own(weak_kex),
+        )
+    }
+
     #[test]
     fn ssh_no_pqc_is_critical() {
-        let r = hndl::assess_ssh_hndl_risk(false, &[], &["curve25519-sha256".to_string()]);
+        let r = ssh_risk(false, &[], &["curve25519-sha256"], &[]);
         assert_eq!(r.risk_level, HndlSeverity::Critical);
         assert!(r.quantum_vulnerable);
     }
 
     #[test]
     fn ssh_pqc_with_weak_kex_is_high() {
-        let r = hndl::assess_ssh_hndl_risk(
+        let r = ssh_risk(
             true,
-            &["sntrup761x25519-sha512".to_string()],
-            &["curve25519-sha256".to_string(), "diffie-hellman-group14-sha256".to_string()],
+            &["sntrup761x25519-sha512"],
+            &["curve25519-sha256", "diffie-hellman-group14-sha256"],
+            &["diffie-hellman-group14-sha256"],
         );
         assert_eq!(r.risk_level, HndlSeverity::High);
         assert!(r.findings.iter().any(|f| f.category == "Weak Classical KEX Available"));
@@ -338,18 +393,138 @@ mod tests {
 
     #[test]
     fn ssh_pqc_with_normal_kex_is_medium() {
-        let r = hndl::assess_ssh_hndl_risk(
-            true,
-            &["sntrup761x25519-sha512".to_string()],
-            &["curve25519-sha256".to_string()],
-        );
+        let r = ssh_risk(true, &["sntrup761x25519-sha512"], &["curve25519-sha256"], &[]);
         assert_eq!(r.risk_level, HndlSeverity::Medium);
     }
 
     #[test]
     fn ssh_pqc_only_is_info() {
-        let r = hndl::assess_ssh_hndl_risk(true, &["sntrup761x25519-sha512".to_string()], &[]);
+        let r = ssh_risk(true, &["sntrup761x25519-sha512"], &[], &[]);
         assert_eq!(r.risk_level, HndlSeverity::Info);
         assert!(!r.quantum_vulnerable);
+    }
+
+    // ── Certificate-file Risk ────────────────────────────────
+
+    #[test]
+    fn cert_rsa2048_is_high() {
+        let r = hndl::assess_cert_file_risk(Some("RSA"), Some(2048), Some(90), Some(300));
+        assert_eq!(r.risk_level, HndlSeverity::High);
+        assert!(r.findings.iter().any(|f| f.category == "RSA-2048 Certificate"));
+    }
+
+    #[test]
+    fn cert_ecdsa_is_medium() {
+        let r = hndl::assess_cert_file_risk(Some("ECDSA-P-256"), Some(256), Some(90), Some(300));
+        assert_eq!(r.risk_level, HndlSeverity::Medium);
+        assert!(r.findings.iter().any(|f| f.category == "ECDSA Certificate"));
+    }
+
+    #[test]
+    fn cert_mldsa_is_info() {
+        let r = hndl::assess_cert_file_risk(Some("ML-DSA-65"), None, Some(90), Some(300));
+        assert_eq!(r.risk_level, HndlSeverity::Info);
+        assert!(r.findings.iter().any(|f| f.category == "PQC Certificate"));
+    }
+
+    #[test]
+    fn cert_expired_is_critical() {
+        let r = hndl::assess_cert_file_risk(Some("RSA"), Some(4096), Some(365), Some(-5));
+        assert_eq!(r.risk_level, HndlSeverity::Critical);
+        assert!(r.findings.iter().any(|f| f.category == "Expired Certificate"));
+    }
+
+    #[test]
+    fn cert_expiring_soon_is_high() {
+        let r = hndl::assess_cert_file_risk(Some("ML-DSA-65"), None, Some(90), Some(10));
+        assert_eq!(r.risk_level, HndlSeverity::High);
+        assert!(r.findings.iter().any(|f| f.category == "Certificate Expiring Soon"));
+    }
+
+    // ── Certificate-file findings are phrased for a file, not a server ──
+
+    #[test]
+    fn cert_file_findings_avoid_server_wording() {
+        // A file on disk has no server, so no finding text should mention one.
+        for key_type in ["RSA", "ECDSA-P-256", "ML-DSA-65"] {
+            let r = hndl::assess_cert_file_risk(Some(key_type), Some(2048), Some(90), Some(300));
+            assert!(
+                r.findings.iter().all(|f| !f.detail.contains("Server")),
+                "cert-file findings for {key_type} should not mention a server: {:?}",
+                r.findings.iter().map(|f| f.detail.clone()).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn server_cert_findings_keep_server_wording() {
+        // The same check over a live handshake still reads "Server uses…".
+        let pqc_hs = make_failed_handshake();
+        let classical_hs = make_completed_handshake("X25519", "TLS13_AES_256_GCM_SHA384", "TLSv1_3");
+        let tls12_hs = make_failed_handshake();
+        let dc = make_downgrade(false);
+        let input = HndlInput {
+            pqc_supported: false, handshake_pqc: Some(&pqc_hs),
+            handshake_classical: Some(&classical_hs), handshake_tls12: Some(&tls12_hs),
+            downgrade_check: Some(&dc), cert_key_type: Some("RSA"),
+            cert_key_bits: Some(2048), cert_validity_days: Some(90),
+        };
+        let result = hndl::assess_hndl_risk(&input);
+        assert!(result.findings.iter().any(|f| {
+            f.category == "RSA-2048 Certificate" && f.detail.contains("Server uses")
+        }));
+    }
+
+    // ── Live fallback: PqcSupported branch (network; run with --ignored) ──
+    // Exercises resolve_via_handshake() end to end against real PQC-enabled hosts,
+    // covering the branch the default quick scan uses when the raw probe gets no
+    // TLS response. Ignored by default because it needs outbound TCP/443 and is slow.
+    // Run with:
+    //   cargo test --offline -- --ignored --nocapture fallback_pqc_supported_against_live_hosts
+    #[test]
+    #[ignore = "network: completes real TLS handshakes against public hosts on :443"]
+    fn fallback_pqc_supported_against_live_hosts() {
+        use crate::config::Config;
+        use crate::handshake::{resolve_via_handshake, FallbackResolution};
+        use crate::utils::Target;
+
+        let hosts = [
+            "cloudflare.com", "google.com", "youtube.com", "facebook.com",
+            "instagram.com", "chatgpt.com", "x.com", "microsoft.com",
+            "apple.com", "linkedin.com", "spotify.com", "paypal.com",
+            "zoom.us", "discord.com", "gitlab.com", "stackoverflow.com",
+            "mozilla.org", "wikipedia.org", "cisco.com", "binance.com",
+        ];
+
+        let config = Config::new();
+        let (mut pqc, mut nopqc, mut unreachable) = (0usize, 0usize, 0usize);
+
+        for host in hosts {
+            let target = Target { host: host.to_string(), port: 443 };
+            match resolve_via_handshake(&config, &target) {
+                FallbackResolution::PqcSupported(group) => {
+                    println!("{host:<20} PqcSupported({group})");
+                    pqc += 1;
+                }
+                FallbackResolution::NoPqc => {
+                    println!("{host:<20} NoPqc");
+                    nopqc += 1;
+                }
+                FallbackResolution::Unreachable => {
+                    println!("{host:<20} Unreachable");
+                    unreachable += 1;
+                }
+            }
+        }
+
+        println!(
+            "\nfallback results over {} hosts: {pqc} PqcSupported, {nopqc} NoPqc, {unreachable} Unreachable",
+            hosts.len()
+        );
+        assert!(
+            pqc >= 10,
+            "expected >=10 of {} hosts to resolve PQC via the fallback, got {pqc}",
+            hosts.len()
+        );
     }
 }

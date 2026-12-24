@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
+mod certfile;
 mod config;
 mod handshake;
 mod hndl;
@@ -37,6 +38,7 @@ fn print_scan_summary(results: &Scan, config: &Config) {
         let target_name = match &results.results[0] {
             ScanResult::Tls { targetspec, .. } => format!("{}", targetspec),
             ScanResult::Ssh { targetspec, .. } => format!("{}", targetspec),
+            ScanResult::Cert { path, .. } => path.clone(),
             _ => "1 target".to_string(),
         };
         println!("  Scanned {} in {:.2}s", target_name, duration);
@@ -53,6 +55,7 @@ fn print_scan_summary(results: &Scan, config: &Config) {
                 pqc_supported,
                 pqc_algos,
                 hybrid_algos,
+                indeterminate,
                 handshake_pqc,
                 handshake_classical,
                 handshake_tls12,
@@ -77,6 +80,8 @@ fn print_scan_summary(results: &Scan, config: &Config) {
 
                     if *pqc_supported {
                         println!("  │  ✅ PQC Support:   Yes ({})", algos.join(", "));
+                    } else if *indeterminate {
+                        println!("  │  ⚠️  PQC Support:   Unknown — reachable but refused all probes (no TLS response)");
                     } else {
                         println!("  │  ❌ PQC Support:   No");
                     }
@@ -277,6 +282,7 @@ fn print_scan_summary(results: &Scan, config: &Config) {
                 pqc_supported,
                 pqc_algos,
                 nonpqc_algos,
+                weak_kex,
                 hndl_assessment,
                 ..
             } => {
@@ -324,20 +330,19 @@ fn print_scan_summary(results: &Scan, config: &Config) {
                                 println!("  │  {} PQC KEX active — sessions quantum-resistant", icon);
                             }
                             "Weak Classical KEX Available" => {
-                                println!("  │  {} Vulnerable KEX algorithms (weak):", icon);
-                                if let Some(algos) = nonpqc_algos {
+                                println!("  │  {} Weak key exchange algorithms:", icon);
+                                if let Some(algos) = weak_kex {
                                     for algo in algos {
-                                        if !algo.starts_with("kex-strict-") && !algo.starts_with("ext-info-") {
-                                            println!("  │        - {}", algo);
-                                        }
+                                        println!("  │        - {}", algo);
                                     }
                                 }
                             }
                             "Classical KEX Fallback Available" => {
-                                println!("  │  {} Vulnerable KEX algorithms:", icon);
+                                println!("  │  {} Quantum-vulnerable KEX fallback available:", icon);
+                                let weak = weak_kex.as_deref().unwrap_or(&[]);
                                 if let Some(algos) = nonpqc_algos {
                                     for algo in algos {
-                                        if !algo.starts_with("kex-strict-") && !algo.starts_with("ext-info-") {
+                                        if !weak.contains(algo) {
                                             println!("  │        - {}", algo);
                                         }
                                     }
@@ -357,7 +362,7 @@ fn print_scan_summary(results: &Scan, config: &Config) {
                                 remediations.push("Enable sntrup761x25519-sha512 or mlkem768x25519-sha256");
                             }
                             "Weak Classical KEX Available" => {
-                                remediations.push("Remove weak classical KEX (diffie-hellman-group14)");
+                                remediations.push("Remove weak KEX (SHA-1 exchanges, diffie-hellman-group1, diffie-hellman-group14)");
                             }
                             "Classical KEX Fallback Available" => {
                                 remediations.push("Prioritize PQC KEX in server configuration");
@@ -373,6 +378,99 @@ fn print_scan_summary(results: &Scan, config: &Config) {
                         }
                     }
                 }
+                println!("  └────────────────────────────────────────");
+                println!();
+            }
+            ScanResult::Cert {
+                path,
+                error,
+                subject,
+                key_type,
+                key_bits,
+                sig_algo,
+                days_until_expiry,
+                hndl_assessment,
+                ..
+            } => {
+                if let Some(err) = error {
+                    println!("  ┌─ {} (Certificate)", path);
+                    println!("  │  Error: {}", err);
+                    println!("  └────────────────────────────────────────");
+                    println!();
+                    continue;
+                }
+
+                let risk_icon = hndl_assessment
+                    .as_ref()
+                    .map(|h| match h.risk_level {
+                        crate::hndl::HndlSeverity::Critical => "🔴",
+                        crate::hndl::HndlSeverity::High => "🟠",
+                        crate::hndl::HndlSeverity::Medium => "🟡",
+                        crate::hndl::HndlSeverity::Low => "🟢",
+                        crate::hndl::HndlSeverity::Info => "✅",
+                    })
+                    .unwrap_or("");
+                let risk_level = hndl_assessment
+                    .as_ref()
+                    .map(|h| format!("{}", h.risk_level))
+                    .unwrap_or_default();
+                println!("  ┌─ {} Risk: {} — {} (Certificate)", risk_icon, risk_level, path);
+                println!("  │");
+                if let Some(subj) = subject {
+                    println!("  │  Subject:   {}", subj);
+                }
+                let key_desc = match (key_type, key_bits) {
+                    (Some(kt), Some(bits)) => format!("{} ({}-bit)", kt, bits),
+                    (Some(kt), None) => kt.clone(),
+                    _ => "unknown".to_string(),
+                };
+                println!("  │  Key:       {}", key_desc);
+                if let Some(sig) = sig_algo {
+                    println!("  │  Signature: {}", sig);
+                }
+                if let Some(days) = days_until_expiry {
+                    if *days < 0 {
+                        println!("  │  Expiry:    EXPIRED {} day(s) ago", -days);
+                    } else {
+                        println!("  │  Expiry:    in {} day(s)", days);
+                    }
+                }
+
+                if let Some(hndl) = hndl_assessment {
+                    for finding in &hndl.findings {
+                        let icon = match finding.severity {
+                            crate::hndl::HndlSeverity::Info => "✅",
+                            _ => "⚠️ ",
+                        };
+                        println!("  │");
+                        println!("  │  {} {}", icon, finding.category);
+                    }
+
+                    let mut remediations: Vec<&str> = Vec::new();
+                    for finding in &hndl.findings {
+                        match finding.category.as_str() {
+                            "RSA-2048 Certificate" | "RSA Certificate" | "ECDSA Certificate" => {
+                                remediations.push("Migrate to an ML-DSA certificate for quantum-safe authentication");
+                            }
+                            "Expired Certificate" => {
+                                remediations.push("Replace the expired certificate");
+                            }
+                            "Certificate Expiring Soon" => {
+                                remediations.push("Renew the certificate before it lapses");
+                            }
+                            _ => {}
+                        }
+                    }
+                    remediations.dedup();
+                    if !remediations.is_empty() {
+                        println!("  │");
+                        println!("  │  🔧 Remediation:");
+                        for r in &remediations {
+                            println!("  │        - {}", r);
+                        }
+                    }
+                }
+
                 println!("  └────────────────────────────────────────");
                 println!();
             }
@@ -533,6 +631,8 @@ fn write_csv(path: &str, scan: &Scan) -> Result<()> {
                     targetspec.host, targetspec.port, pqc_supported, algos, hndl,
                 )?;
             }
+            // Certificate-file results are not emitted to the TLS-oriented CSV.
+            ScanResult::Cert { .. } => {}
             ScanResult::Done => {}
         }
     }
@@ -656,6 +756,8 @@ fn write_xml(path: &str, scan: &Scan) -> Result<()> {
                 }
                 writeln!(w, "  </target>")?;
             }
+            // Certificate-file results are not emitted to the TLS-oriented XML.
+            ScanResult::Cert { .. } => {}
             ScanResult::Done => {}
         }
     }
@@ -755,6 +857,24 @@ fn main() -> Result<()> {
                 .disable_help_flag(true)
                 .disable_version_flag(true),
         )
+        .subcommand(
+            Command::new("cert-scan")
+                .about("Scan certificate files on disk for quantum-vulnerable keys")
+                .next_help_heading("Target")
+                .args(vec![
+                    Arg::new("path")
+                        .short('p')
+                        .long("path")
+                        .value_name("FILE|DIR")
+                        .required(true)
+                        .action(ArgAction::Append)
+                        .help("Certificate file or directory to scan (repeatable)"),
+                ])
+                .next_help_heading("Output")
+                .args(output_args("JSON"))
+                .disable_help_flag(true)
+                .disable_version_flag(true),
+        )
         .get_matches();
 
     let config = Config::new();
@@ -778,6 +898,10 @@ fn main() -> Result<()> {
     let mut output_csv_file: Option<&String> = None;
     let mut output_xml_file: Option<&String> = None;
     let output_report_file: Option<&String>;
+
+    // Certificate-file scanning runs offline and bypasses the network scan runner.
+    let mut is_cert_scan = false;
+    let mut cert_paths: Vec<String> = Vec::new();
 
     match matches.subcommand() {
         Some(("tls-scan", sub_matches)) => {
@@ -816,16 +940,32 @@ fn main() -> Result<()> {
             output_json_file = sub_matches.get_one::<String>("output");
             output_report_file = sub_matches.get_one::<String>("report");
         }
+        Some(("cert-scan", sub_matches)) => {
+            log::info!("Starting certificate file scan");
+            is_cert_scan = true;
+            cert_paths = sub_matches
+                .get_many::<String>("path")
+                .map(|vals| vals.cloned().collect())
+                .unwrap_or_default();
+            log::info!("Loaded {} path(s) for certificate scan", cert_paths.len());
+            output_json_file = sub_matches.get_one::<String>("output");
+            output_report_file = None;
+        }
         _ => unreachable!("somehow reached this"),
     }
 
-    log::info!("Initializing async runtime");
-    let rt = Runtime::new()?;
     let config = Arc::new(config);
 
-    log::info!("Starting scan execution");
-    let results = rt.block_on(scan_runner(config.clone(), scan));
-    rt.shutdown_background();
+    let results = if is_cert_scan {
+        certfile::cert_scan(&cert_paths)
+    } else {
+        log::info!("Initializing async runtime");
+        let rt = Runtime::new()?;
+        log::info!("Starting scan execution");
+        let results = rt.block_on(scan_runner(config.clone(), scan));
+        rt.shutdown_background();
+        results
+    };
 
     log::info!("Scan completed. Total results: {}", results.results.len());
     log::info!(

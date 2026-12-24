@@ -70,7 +70,7 @@ pub fn assess_hndl_risk(input: &HndlInput) -> HndlAssessment {
     check_pqc_key_exchange(input, &mut findings);
     check_tls12_fallback(input, &mut findings);
     check_forward_secrecy(input, &mut findings);
-    check_certificate_risks(input, &mut findings);
+    check_certificate_risks(input, &mut findings, CertSubject::Server);
     check_static_rsa(input, &mut findings);
     check_downgrade_risk(input, &mut findings);
 
@@ -93,8 +93,16 @@ pub fn assess_hndl_risk(input: &HndlInput) -> HndlAssessment {
     }
 }
 
-/// Run HNDL risk assessment for an SSH target based on advertised KEX algorithms.
-pub fn assess_ssh_hndl_risk(pqc_supported: bool, pqc_algos: &[String], nonpqc_algos: &[String]) -> HndlAssessment {
+/// Run HNDL risk assessment for an SSH target based on its advertised algorithms.
+///
+/// `weak_kex`, `weak_host_keys`, `weak_ciphers`, and `weak_macs` are the subsets of the
+/// server's advertised algorithms that the SSH collector classified as weak.
+pub fn assess_ssh_hndl_risk(
+    pqc_supported: bool,
+    pqc_algos: &[String],
+    nonpqc_algos: &[String],
+    weak_kex: &[String],
+) -> HndlAssessment {
     let mut findings = Vec::new();
 
     if !pqc_supported {
@@ -130,21 +138,23 @@ pub fn assess_ssh_hndl_risk(pqc_supported: bool, pqc_algos: &[String], nonpqc_al
         }
     }
 
-    // Check if classical-only KEX algorithms are also present (fallback risk)
-    if pqc_supported && !nonpqc_algos.is_empty() {
-        let has_weak = nonpqc_algos.iter().any(|a| {
-            a.contains("diffie-hellman-group14") || a.contains("diffie-hellman-group1")
+    // Weak key exchange is quantum-vulnerable and, when PQC is also offered, a downgrade target.
+    if !weak_kex.is_empty() {
+        findings.push(HndlFinding {
+            severity: HndlSeverity::High,
+            category: "Weak Classical KEX Available".to_string(),
+            detail: format!(
+                "SSH server advertises weak key exchange algorithms: {}. These use SHA-1 or \
+                 small MODP groups; a downgrade attack could force quantum-vulnerable key exchange.",
+                weak_kex.join(", ")
+            ),
         });
-        if has_weak {
-            findings.push(HndlFinding {
-                severity: HndlSeverity::High,
-                category: "Weak Classical KEX Available".to_string(),
-                detail: "SSH server also advertises weak classical KEX algorithms \
-                         (e.g. diffie-hellman-group14). A downgrade attack could force \
-                         sessions to use quantum-vulnerable key exchange."
-                    .to_string(),
-            });
-        } else {
+    }
+
+    // A non-weak classical KEX offered alongside PQC is a backward-compatibility fallback.
+    if pqc_supported {
+        let has_fallback = nonpqc_algos.iter().any(|a| !weak_kex.contains(a));
+        if has_fallback {
             findings.push(HndlFinding {
                 severity: HndlSeverity::Medium,
                 category: "Classical KEX Fallback Available".to_string(),
@@ -173,9 +183,89 @@ pub fn assess_ssh_hndl_risk(pqc_supported: bool, pqc_algos: &[String], nonpqc_al
     }
 }
 
+/// Run a quantum-risk assessment for a certificate read from disk.
+///
+/// Only the certificate checks apply: there is no key exchange or traffic to evaluate, so this
+/// reports on the certificate's key type (quantum-forgeable authentication) and its validity.
+pub fn assess_cert_file_risk(
+    key_type: Option<&str>,
+    key_bits: Option<u32>,
+    validity_days: Option<i64>,
+    days_until_expiry: Option<i64>,
+) -> HndlAssessment {
+    let mut findings = Vec::new();
+
+    // Reuse the certificate key-type and validity-window checks. With no PQC key-exchange
+    // context, cert findings are not capped at Medium.
+    let input = HndlInput {
+        pqc_supported: false,
+        handshake_pqc: None,
+        handshake_classical: None,
+        handshake_tls12: None,
+        downgrade_check: None,
+        cert_key_type: key_type,
+        cert_key_bits: key_bits,
+        cert_validity_days: validity_days,
+    };
+    check_certificate_risks(&input, &mut findings, CertSubject::File);
+
+    // Expiry relative to now is a weak-today concern, independent of quantum risk.
+    if let Some(days) = days_until_expiry {
+        if days < 0 {
+            findings.push(HndlFinding {
+                severity: HndlSeverity::Critical,
+                category: "Expired Certificate".to_string(),
+                detail: format!(
+                    "Certificate expired {} day(s) ago and is no longer valid for authentication.",
+                    -days
+                ),
+            });
+        } else if days <= 30 {
+            findings.push(HndlFinding {
+                severity: HndlSeverity::High,
+                category: "Certificate Expiring Soon".to_string(),
+                detail: format!("Certificate expires in {} day(s). Renew it before it lapses.", days),
+            });
+        }
+    }
+
+    let risk_level = findings
+        .iter()
+        .map(|f| f.severity.clone())
+        .max()
+        .unwrap_or(HndlSeverity::Info);
+
+    let quantum_vulnerable = risk_level >= HndlSeverity::High;
+    let summary = build_summary(&risk_level, &findings);
+
+    HndlAssessment {
+        risk_level,
+        quantum_vulnerable,
+        findings,
+        summary,
+    }
+}
+
 /// Check 1: Is PQC key exchange negotiated?
 fn check_pqc_key_exchange(input: &HndlInput, findings: &mut Vec<HndlFinding>) {
     if !input.pqc_supported {
+        // If no handshake completed at all, the server may simply be refusing our client, and we
+        // cannot assert it lacks PQC. Report undetermined rather than a false CRITICAL.
+        let any_completed = [input.handshake_pqc, input.handshake_classical, input.handshake_tls12]
+            .into_iter()
+            .flatten()
+            .any(|h| h.completed);
+        if !any_completed {
+            findings.push(HndlFinding {
+                severity: HndlSeverity::Low,
+                category: "PQC Status Undetermined".to_string(),
+                detail: "No TLS handshake could be completed with this server, so its \
+                         post-quantum support could not be determined — it may be filtering \
+                         non-browser clients. Re-scan or verify manually."
+                    .to_string(),
+            });
+            return;
+        }
         findings.push(HndlFinding {
             severity: HndlSeverity::Critical,
             category: "No PQC Key Exchange".to_string(),
@@ -352,8 +442,20 @@ fn check_forward_secrecy(input: &HndlInput, findings: &mut Vec<HndlFinding>) {
     }
 }
 
+/// Whether a certificate finding describes a server's live certificate or a certificate file on
+/// disk, so the wording reads correctly in each mode ("Server uses…" versus "Certificate…").
+#[derive(Clone, Copy)]
+enum CertSubject {
+    Server,
+    File,
+}
+
 /// Check 4: Certificate key type and size risks.
-fn check_certificate_risks(input: &HndlInput, findings: &mut Vec<HndlFinding>) {
+fn check_certificate_risks(
+    input: &HndlInput,
+    findings: &mut Vec<HndlFinding>,
+    subject: CertSubject,
+) {
     // When PQC key exchange is active, cert forgery requires an active MitM
     // (not passive harvest), so cap cert findings at Medium.
     let cert_cap = if input.pqc_supported {
@@ -367,15 +469,18 @@ fn check_certificate_risks(input: &HndlInput, findings: &mut Vec<HndlFinding>) {
 
         if key_upper.contains("RSA") {
             let bits = input.cert_key_bits.unwrap_or(0);
+            let lead = match subject {
+                CertSubject::Server => format!("Server uses RSA-{bits} certificate."),
+                CertSubject::File => format!("Certificate uses an RSA-{bits} key."),
+            };
             if bits > 0 && bits <= 2048 {
                 findings.push(HndlFinding {
                     severity: cert_cap.clone(),
                     category: "RSA-2048 Certificate".to_string(),
                     detail: format!(
-                        "Server uses RSA-{} certificate. RSA-2048 is estimated to be \
-                         breakable by a quantum computer with ~4000 logical qubits. \
-                         Certificate authentication can be forged post-quantum.",
-                        bits
+                        "{lead} RSA-2048 is estimated to be breakable by a quantum computer \
+                         with ~4000 logical qubits. Certificate authentication can be forged \
+                         post-quantum."
                     ),
                 });
             } else if bits > 2048 {
@@ -383,31 +488,37 @@ fn check_certificate_risks(input: &HndlInput, findings: &mut Vec<HndlFinding>) {
                     severity: HndlSeverity::Medium,
                     category: "RSA Certificate".to_string(),
                     detail: format!(
-                        "Server uses RSA-{} certificate. Larger RSA keys provide more \
-                         time but are still quantum-vulnerable.",
-                        bits
+                        "{lead} Larger RSA keys provide more time but are still \
+                         quantum-vulnerable."
                     ),
                 });
             }
         } else if key_upper.contains("ECDSA") || key_upper.contains("EC") {
+            let lead = match subject {
+                CertSubject::Server => format!("Server uses {key_type} certificate."),
+                CertSubject::File => format!("Certificate key type is {key_type}."),
+            };
             findings.push(HndlFinding {
                 severity: HndlSeverity::Medium,
                 category: "ECDSA Certificate".to_string(),
                 detail: format!(
-                    "Server uses {} certificate. ECDSA is quantum-vulnerable but \
-                     requires fewer qubits to break than equivalent RSA. Certificate \
-                     authentication can be forged post-quantum.",
-                    key_type
+                    "{lead} ECDSA is quantum-vulnerable but requires fewer qubits to break \
+                     than equivalent RSA. Certificate authentication can be forged post-quantum."
                 ),
             });
         } else if key_upper.contains("ML-DSA") || key_upper.contains("SLH-DSA") {
+            let detail = match subject {
+                CertSubject::Server => {
+                    format!("Server uses {key_type} certificate — quantum-safe authentication.")
+                }
+                CertSubject::File => {
+                    format!("Certificate key type is {key_type} — quantum-safe authentication.")
+                }
+            };
             findings.push(HndlFinding {
                 severity: HndlSeverity::Info,
                 category: "PQC Certificate".to_string(),
-                detail: format!(
-                    "Server uses {} certificate — quantum-safe authentication.",
-                    key_type
-                ),
+                detail,
             });
         }
     }
