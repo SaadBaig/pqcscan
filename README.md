@@ -30,14 +30,14 @@
 # Installation
 
 ## Binary Releases
-Binary releases for Linux, macOS, and Windows are available on the [releases](https://github.com/anvilsecure/pqcscan/releases) page.
+Binary releases for Linux, macOS, and Windows are available on the [releases](https://github.com/SaadBaig/pqcscan/releases) page.
 
 ## Building from Source
 
 Requires Rust 1.83 or later (for rustls compatibility).
 
 ```
-git clone https://github.com/anvilsecure/pqcscan.git
+git clone https://github.com/SaadBaig/pqcscan.git
 cd pqcscan
 cargo build --release
 ./target/release/pqcscan --help
